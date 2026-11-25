@@ -13,6 +13,28 @@ keymap.set("n", "<C-j>", "<cmd>TmuxNavigateDown<cr>")
 keymap.set("n", "<C-k>", "<cmd>TmuxNavigateUp<cr>")
 keymap.set("n", "<C-l>", "<cmd>TmuxNavigateRight<cr>")
 
+-- Inside Rex (and not tmux): move between splits, and hand off to Rex panes at the edge.
+-- Rex passes ctrl+h/j/k/l to nvim (see ~/.config/rex/init.lua).
+if vim.env.REX_SESSION and vim.env.REX_BIN_DIR and not vim.env.TMUX then
+  local rex_bin = vim.env.REX_BIN_DIR .. "/rex"
+  local function navigate(wincmd, direction)
+    return function()
+      local win = vim.api.nvim_get_current_win()
+      vim.cmd("wincmd " .. wincmd)
+      if vim.api.nvim_get_current_win() == win then
+        vim.system({
+          rex_bin, "api", "call", "-s", vim.env.REX_SESSION,
+          "session.focus_direction", vim.json.encode({ direction = direction }),
+        })
+      end
+    end
+  end
+  keymap.set("n", "<C-h>", navigate("h", "left"), { desc = "Go to left window or Rex pane" })
+  keymap.set("n", "<C-j>", navigate("j", "down"), { desc = "Go to lower window or Rex pane" })
+  keymap.set("n", "<C-k>", navigate("k", "up"), { desc = "Go to upper window or Rex pane" })
+  keymap.set("n", "<C-l>", navigate("l", "right"), { desc = "Go to right window or Rex pane" })
+end
+
 keymap.set("n", "Y", "y$")
 
 keymap.set("n", "<leader>q", "<cmd>q<cr>", { desc = "Quit" })
