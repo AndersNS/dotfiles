@@ -76,6 +76,10 @@ in
           if isDarwin then
             ''
 
+              # In zshenv (not just .zshrc) so non-interactive shells, e.g. commands Rex
+              # launches in panes, also find Homebrew tools like git-lfs.
+              [[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv zsh)"
+
               export DOCKER_HOST=unix:///$HOME/.config/colima/default/docker.sock
               export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
               # export TESTCONTAINERS_HOST_OVERRIDE=$(colima ls -j | jq -r '.address')

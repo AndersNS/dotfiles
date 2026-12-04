@@ -15,7 +15,9 @@ keymap.set("n", "<C-l>", "<cmd>TmuxNavigateRight<cr>")
 
 -- Inside Rex (and not tmux): move between splits, and hand off to Rex panes at the edge.
 -- Rex passes ctrl+h/j/k/l to nvim (see ~/.config/rex/init.lua).
-if vim.env.REX_SESSION and vim.env.REX_BIN_DIR and not vim.env.TMUX then
+-- Newer Rex exports only REX_BLOCK (no REX_SESSION); -s accepts a block ID.
+local rex_target = vim.env.REX_BLOCK or vim.env.REX_SESSION
+if rex_target and vim.env.REX_BIN_DIR and not vim.env.TMUX then
   local rex_bin = vim.env.REX_BIN_DIR .. "/rex"
   local function navigate(wincmd, direction)
     return function()
@@ -23,7 +25,7 @@ if vim.env.REX_SESSION and vim.env.REX_BIN_DIR and not vim.env.TMUX then
       vim.cmd("wincmd " .. wincmd)
       if vim.api.nvim_get_current_win() == win then
         vim.system({
-          rex_bin, "api", "call", "-s", vim.env.REX_SESSION,
+          rex_bin, "api", "call", "-s", rex_target,
           "session.focus_direction", vim.json.encode({ direction = direction }),
         })
       end

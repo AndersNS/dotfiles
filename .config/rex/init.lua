@@ -274,3 +274,228 @@ rex.action{
   end,
 }
 rex.bind("ctrl+a>s", "switch_session")
+
+-- =============================================================================
+-- Git worktrees (ported from wtree-* in ~/.aliases)
+-- =============================================================================
+
+-- The Rex server runs with launchd's PATH (/usr/bin:/bin:…), which misses Nix and Homebrew,
+-- so git would be Apple's and git-lfs wouldn't be found. Put the user's tool dirs first.
+local user_path = (function()
+  local home, user = os.getenv("HOME") or "", os.getenv("USER") or ""
+  return table.concat({
+    "/etc/profiles/per-user/" .. user .. "/bin", home .. "/.nix-profile/bin",
+    "/run/current-system/sw/bin", "/nix/var/nix/profiles/default/bin",
+    "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
+    os.getenv("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin",
+  }, ":")
+end)()
+
+-- Run git in dir. Returns trimmed stdout, or nil and stderr.
+local function git(dir, ...)
+  local r, err = rex.exec({ "git", ... }, { cwd = dir, timeout = 30, env = { PATH = user_path } })
+  if r == nil then return nil, err end
+  if not r.ok then return nil, (r.stderr ~= "" and r.stderr or r.stdout):gsub("%s+$", "") end
+  return (r.stdout:gsub("%s+$", ""))
+end
+
+-- The bare repo that holds the worktrees, found from the focused pane's directory.
+local function worktree_root(ctx)
+  local cwd = focused_cwd(ctx)
+  local common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+  if common == nil then error("Not in a git repository: " .. cwd, 0) end
+  return common
+end
+
+local function find_session(label)
+  local list, err = rex.call("session.list", {})
+  if list == nil then error(err, 0) end
+  for _, s in ipairs(list.sessions or {}) do
+    if s.label == label then return s.session_id end
+  end
+end
+
+-- Open (or switch to) a session for a worktree: claude on the left, a shell on the right.
+-- Same layout as ~/.config/workmux/config.yaml. setup = true types the install command
+-- into the right pane (only for freshly created worktrees).
+local function open_worktree_session(name, path, setup)
+  local session_id = find_session(name)
+  if session_id == nil then
+    local shell = "com.superlogical.terminal.shell"
+    local created, e = rex.call("session.create", {
+      label = name,
+      initial_windows = { { layout = rex.layout.horizontal(0.5,
+        rex.layout.block{ flavor = shell, options = { cwd = path, initial_input = "claude\r" } },
+        rex.layout.block{ flavor = shell, options = { cwd = path,
+          initial_input = setup and "npm ci && npm run prepare && dotnet restore\r" or nil } }) } },
+    })
+    if created == nil then error(e, 0) end
+    session_id = created.session_id
+    local first = created.initial_windows[1]
+    rex.call("session.focus_block", { session_id = session_id, block_id = first.block_ids[1] })
+  end
+  rex.client.queue("session.select", { session_id = session_id })
+end
+
+-- Repo name for session labels, from the bare repo path:
+-- ~/source/nhn/sb-worktree -> sb, ~/x/app.git -> app, ~/x/app/.bare -> app.
+local function repo_name(root)
+  local name = root:match("([^/]+)/*$") or root
+  if name == ".bare" or name == ".git" then
+    name = root:match("([^/]+)/+[^/]+/*$") or name
+  end
+  name = name:gsub("%.git$", ""):gsub("%-worktrees?$", "")
+  return name
+end
+
+-- Session label for a worktree: <repo>/<folder>.
+local function worktree_label(root, path)
+  return repo_name(root) .. "/" .. (path:match("([^/]+)/*$") or path)
+end
+
+-- Branch name -> folder name: last path component, dots become hyphens.
+local function folder_for(branch)
+  return ((branch:match("([^/]+)$") or ""):gsub("%.", "-"))
+end
+
+-- Worktrees other than the bare root. Returns { [branch] = path } and a list of
+-- { path, branch } in git's order (branch is nil for a detached HEAD).
+local function list_worktrees(root)
+  local by_branch, list, current = {}, {}, nil
+  for line in (git(root, "worktree", "list", "--porcelain") or ""):gmatch("[^\n]+") do
+    if line:match("^worktree ") then
+      local path = line:sub(10)
+      current = nil
+      if path ~= root then
+        current = { path = path }
+        list[#list + 1] = current
+      end
+    elseif line:match("^branch refs/heads/") and current then
+      current.branch = line:sub(19)
+      by_branch[current.branch] = current.path
+    end
+  end
+  return by_branch, list
+end
+
+-- Branch names, newest first. Returns a list of { name, local = bool, remote = bool }.
+local function list_branches(root)
+  local list, index = {}, {}
+  local function add(name, kind)
+    if index[name] == nil then
+      list[#list + 1] = { name = name }
+      index[name] = list[#list]
+    end
+    index[name][kind] = true
+  end
+  for b in (git(root, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)",
+                "refs/heads") or ""):gmatch("[^\n]+") do add(b, "local") end
+  for b in (git(root, "for-each-ref", "--sort=-committerdate", "--format=%(refname:lstrip=3)",
+                "refs/remotes/origin") or ""):gmatch("[^\n]+") do
+    if b ~= "HEAD" and b ~= "" then add(b, "remote") end
+  end
+  return list, index
+end
+
+-- Ask for the base of a new branch: origin/main first, then remote and local branches.
+local function pick_base(root, branch, branches)
+  local default = git(root, "rev-parse", "--verify", "--quiet", "origin/main") and "origin/main" or "main"
+  local items, seen = { { id = default, title = default, icon = "branch" } }, { [default] = true }
+  for _, b in ipairs(branches) do
+    for _, ref in ipairs({ b.remote and ("origin/" .. b.name), b["local"] and b.name }) do
+      if ref and not seen[ref] then
+        seen[ref] = true
+        items[#items + 1] = { id = ref, title = ref, icon = "branch",
+                              detail = ref:match("^origin/") and "remote" or nil }
+      end
+    end
+  end
+  local choice = rex.ui.pick{ title = "Base branch for " .. branch, placeholder = "Filter branches",
+                              items = items, allow_other = true, confirm = "Create worktree" }
+  if type(choice) == "table" then return choice.text end
+  return choice
+end
+
+-- Open a worktree for a branch: jump to it if it exists, check out an existing local or
+-- remote branch, or create a new branch from a base. Replaces wtree-new and wtree-existing.
+rex.action{
+  name  = "wtree",
+  title = "Worktree: Open or New Branch…",
+  keywords = "git worktree branch workmux checkout existing new",
+  args  = { branch = "string?", from = "string?" },
+  run   = function(ctx, args)
+    local root = worktree_root(ctx)
+
+    local _, fetch_err = git(root, "fetch", "origin", "--prune")
+    if fetch_err then rex.log("warn", "wtree: git fetch failed: " .. fetch_err) end
+
+    local worktrees = list_worktrees(root)
+    local branches, by_name = list_branches(root)
+
+    local branch = args.branch
+    if branch == nil then
+      local items = {}
+      for _, b in ipairs(branches) do
+        local wt = worktrees[b.name]
+        items[#items + 1] = {
+          id = b.name, title = b.name,
+          icon = wt and "folder" or "branch",
+          subtitle = wt and wt:gsub("^" .. root:gsub("%p", "%%%0") .. "/", "") or nil,
+          detail = wt and "worktree" or (b["local"] and "local" or "remote"),
+        }
+      end
+      -- Worktrees first, then the rest; each group keeps its recency order.
+      local sorted = {}
+      for _, it in ipairs(items) do if it.detail == "worktree" then sorted[#sorted + 1] = it end end
+      for _, it in ipairs(items) do if it.detail ~= "worktree" then sorted[#sorted + 1] = it end end
+
+      local choice = rex.ui.pick{ title = "Worktree branch",
+                                  placeholder = "Pick a branch, or type a new name",
+                                  value = "", items = sorted, allow_other = true, confirm = "Open" }
+      if choice == nil then return end
+      branch = type(choice) == "table" and choice.text or choice
+    end
+    branch = branch:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^origin/", "")
+    if git(root, "check-ref-format", "--branch", branch) == nil then
+      error("Invalid branch name: " .. branch, 0)
+    end
+
+    -- 1. Already checked out in a worktree: open its session.
+    local existing = worktrees[branch]
+    if existing then
+      return open_worktree_session(worktree_label(root, existing), existing, false)
+    end
+
+    local folder = folder_for(branch)
+    if not folder:match("^[%w_-]+$") then error("Invalid folder name: " .. folder, 0) end
+    local path = root .. "/" .. folder
+    local probe = io.open(path)
+    if probe then
+      probe:close()
+      error("Path already exists and isn't a worktree for " .. branch .. ": " .. path, 0)
+    end
+
+    local b, e = by_name[branch], nil
+    if b and b["local"] then
+      -- 2. Existing local branch.
+      _, e = git(root, "worktree", "add", path, branch)
+    elseif b and b.remote then
+      -- 3. Remote-only branch: local branch tracking origin.
+      _, e = git(root, "worktree", "add", "--track", "-b", branch, path, "origin/" .. branch)
+    else
+      -- 4. New branch from a base. --no-track: the first push sets the real upstream.
+      local from = args.from or pick_base(root, branch, branches)
+      if from == nil then return end
+      if git(root, "rev-parse", "--verify", "--quiet", from) == nil then
+        error("Base branch '" .. from .. "' does not exist", 0)
+      end
+      _, e = git(root, "worktree", "add", "--no-track", "-b", branch, path, from)
+    end
+    if e then error("git worktree add failed: " .. e, 0) end
+    rex.log("info", "wtree: created " .. path .. " (" .. branch .. ")")
+
+    open_worktree_session(worktree_label(root, path), path, true)
+  end,
+}
+rex.bind("ctrl+a>shift+n", "wtree")
+
